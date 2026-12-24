@@ -20,7 +20,8 @@ export type ActivateAdvisor = (
 
 export const registerCommandLifecycle = (
   runtime: CommandRuntime,
-  activateAdvisor: ActivateAdvisor
+  activateAdvisor: ActivateAdvisor,
+  closeDashboard: () => Promise<void>
 ) => {
   runtime.pi.on("session_start", async (_event, ctx) => {
     runtime.noteAdvisorToolsStateChange();
@@ -91,7 +92,7 @@ export const registerCommandLifecycle = (
     // Executor settings are changed explicitly through `/advisor-models`.
   });
 
-  runtime.pi.on("session_shutdown", (_event, ctx) => {
+  runtime.pi.on("session_shutdown", async (_event, ctx) => {
     runtime.noteAdvisorToolsStateChange();
     clearSessionActivationOverrides(ctx);
 
@@ -116,5 +117,6 @@ export const registerCommandLifecycle = (
     runtime.manualProgressTimers.clear();
     runtime.manualProgress.clear();
     runtime.herdrActivity.clear();
+    await closeDashboard();
   });
 };

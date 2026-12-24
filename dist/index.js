@@ -500,6 +500,24 @@ ${patch}` : "Patch: (no tracked-file content changes)");
     };
   }
 };
+var COMMIT_SCAN_LIMIT = 1000;
+var collectCommitSubjects = async (cwd, run = deadlineRunner()) => {
+  try {
+    const output = await run([
+      "log",
+      "--no-show-signature",
+      `--max-count=${COMMIT_SCAN_LIMIT}`,
+      "--format=%h%x1f%aI%x1f%s"
+    ], cwd);
+    return output.split(`
+`).flatMap((line) => {
+      const [hash, date, subject] = line.split("\x1F");
+      return hash && date && subject ? [{ date, hash, subject }] : [];
+    });
+  } catch {
+    return [];
+  }
+};
 
 // src/jev/base-url.ts
 var JEV_SYSTEM_ONE_PATH = "/v1/systemone";
@@ -16150,8 +16168,1579 @@ var registerAdvisorConfigurationTool = (runtime, dependencies = {}) => {
   });
 };
 
+// src/dashboard/advisor-decisions.ts
+import { createHash as createHash3 } from "node:crypto";
+
+// src/dashboard/types.ts
+var GATE_DECISIONS = ["proceed", "revise", "blocked"];
+var DECISION_STATUSES = [
+  ...GATE_DECISIONS,
+  "advised",
+  "skipped",
+  "failed"
+];
+
+// src/dashboard/advisor-decisions.ts
+var MANUAL_FAILURE_PREFIX = "**Advisor consultation failed:**";
+var isAdvisorTool = (value) => value === "ask_advisor" || value === "record_advisor_outcome";
+var text = (value) => isString(value) && value ? value : undefined;
+var record = (value) => isRecord(value) ? value : {};
+var contentText = (content) => contentParts(content).map((part) => {
+  if (isString(part)) {
+    return part;
+  }
+  return isRecord(part) && isString(part.text) ? part.text : "";
+}).filter(Boolean).join(`
+`);
+var entryKey = (entry) => isString(entry.id) && isString(entry.timestamp) ? `${entry.id}\x00${entry.timestamp}` : undefined;
+var baseDecision = (key, entry, details, { session }) => ({
+  adviceId: text(details.adviceId),
+  id: createHash3("sha256").update(key).digest("hex").slice(0, 20),
+  model: text(details.advisor),
+  sessionId: session.id,
+  sessionLabel: session.name ?? session.id.slice(0, 8),
+  timestamp: String(entry.timestamp),
+  usage: snapshotAdvisorUsage(details.usage)
+});
+var gateStatus = (details) => GATE_DECISIONS.find((value) => value === details.decision) ?? "failed";
+var fromCustomMessage = (key, entry, cursor) => {
+  const details = record(entry.details);
+  const response = text(details.text) ?? contentText(entry.content);
+  const base = baseDecision(key, entry, details, cursor);
+  switch (entry.customType) {
+    case "advisor-loop-result": {
+      return {
+        ...base,
+        effect: text(details.effect),
+        failure: text(details.failure),
+        kind: "gate",
+        question: cursor.loopQuestion,
+        response,
+        status: gateStatus(details),
+        trigger: "repeated-tool-call"
+      };
+    }
+    case "advisor-turn-gate-result": {
+      return {
+        ...base,
+        kind: "consultation",
+        question: cursor.turnQuestion,
+        response,
+        status: "advised",
+        trigger: "turn-gate"
+      };
+    }
+    case "advisor-manual-result": {
+      return {
+        ...base,
+        kind: "consultation",
+        question: text(details.question),
+        response,
+        status: response.startsWith(MANUAL_FAILURE_PREFIX) ? "failed" : "advised",
+        trigger: "manual"
+      };
+    }
+    default: {
+      return;
+    }
+  }
+};
+var toolCallsFrom = (message, cursor) => {
+  const details = record(message.details);
+  if (isAdvisorTool(message.toolName)) {
+    return [
+      {
+        args: cursor.calls.get(String(message.toolCallId)) ?? {},
+        details,
+        failed: message.isError === true,
+        name: message.toolName
+      }
+    ];
+  }
+  return contentParts(details.toolCommands).flatMap((command) => isRecord(command) && command.mode === "execute" && isAdvisorTool(command.tool) ? [
+    {
+      args: record(command.args),
+      details: record(command.inner),
+      failed: command.exitCode !== 0,
+      name: command.tool
+    }
+  ] : []);
+};
+var fromConsultation = (key, entry, call, cursor) => {
+  const { args, details, failed } = call;
+  let status = "advised";
+  if (failed) {
+    status = "failed";
+  } else if (record(details.jev).skipped === true) {
+    status = "skipped";
+  }
+  return {
+    ...baseDecision(key, entry, details, cursor),
+    kind: "consultation",
+    question: text(details.question) ?? text(args.question),
+    response: text(details.text) ?? contentText(record(entry.message).content),
+    status,
+    trigger: "executor-requested"
+  };
+};
+var outcomeFrom = (entry, { args, details }) => {
+  if (details.recorded !== true || !isString(args.adviceId) || !isString(args.adoption) || !isString(args.validationStatus)) {
+    return;
+  }
+  return {
+    adoption: args.adoption,
+    adviceId: args.adviceId,
+    timestamp: String(entry.timestamp),
+    validationStatus: args.validationStatus
+  };
+};
+var trackContext = (entry, cursor) => {
+  if (entry.customType === "advisor-loop-call") {
+    cursor.loopQuestion = text(record(entry.details).question);
+  } else if (entry.customType === "advisor-turn-gate-call") {
+    cursor.turnQuestion = text(record(entry.details).question);
+  }
+  const message = record(entry.message);
+  if (message.role !== "assistant") {
+    return;
+  }
+  for (const part of contentParts(message.content)) {
+    if (isRecord(part) && part.type === "toolCall" && isString(part.id)) {
+      cursor.calls.set(part.id, record(part.arguments));
+    }
+  }
+};
+var collectAdvisorData = (scan) => {
+  const seen = new Set;
+  const decisions = [];
+  const outcomes = new Map;
+  let malformedLines = 0;
+  for (const session of scan.sessions) {
+    const cursor = { calls: new Map, session };
+    malformedLines += session.malformedLines;
+    for (const entry of session.entries) {
+      trackContext(entry, cursor);
+      const key = entryKey(entry);
+      if (!key || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const message = record(entry.message);
+      if (entry.type === "custom_message") {
+        const decision = fromCustomMessage(key, entry, cursor);
+        if (decision) {
+          decisions.push(decision);
+        }
+      } else if (message.role === "toolResult") {
+        for (const [index, call] of toolCallsFrom(message, cursor).entries()) {
+          if (call.name === "ask_advisor") {
+            decisions.push(fromConsultation(`${key}\x00${index}`, entry, call, cursor));
+          } else {
+            const outcome = outcomeFrom(entry, call);
+            if (outcome) {
+              outcomes.set(outcome.adviceId, outcome);
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const decision of decisions) {
+    if (decision.adviceId) {
+      decision.outcome = outcomes.get(decision.adviceId);
+    }
+  }
+  decisions.sort((left, right) => right.timestamp.localeCompare(left.timestamp));
+  return {
+    decisions,
+    malformedLines,
+    outcomes: [...outcomes.values()],
+    sessionCount: scan.sessions.length,
+    unreadableFiles: scan.unreadableFiles
+  };
+};
+var advisorRevision = ({ decisions, outcomes }) => {
+  const hash = createHash3("sha256");
+  for (const { id } of decisions) {
+    hash.update(id);
+  }
+  for (const { adviceId, timestamp } of outcomes) {
+    hash.update(`${adviceId}\x00${timestamp}`);
+  }
+  return hash.digest("hex").slice(0, 16);
+};
+
+// src/dashboard/benchmark-decisions.ts
+import { readdir, readFile } from "node:fs/promises";
+import { join as join4 } from "node:path";
+var MAX_REPORTS = 10;
+var rate = (value) => isNumber(value) && value >= 0 && value <= 1 ? value : undefined;
+var parseBenchmarkReport = (source) => {
+  let report;
+  try {
+    report = JSON.parse(source);
+  } catch {
+    return;
+  }
+  if (!isRecord(report) || report.tier !== "decisions" || !isString(report.status) || !isString(report.generatedAt) || !isRecord(report.metrics)) {
+    return;
+  }
+  const arms = Object.entries(isRecord(report.metrics.arms) ? report.metrics.arms : {}).flatMap(([name, value]) => isRecord(value) ? [
+    {
+      catchRate: rate(value.catchRate),
+      falseAlarmRate: rate(value.falseAlarmRate),
+      name
+    }
+  ] : []);
+  return {
+    arms,
+    generatedAt: report.generatedAt,
+    live: report.metrics.live === true,
+    status: report.status,
+    warnings: Array.isArray(report.warnings) ? report.warnings.filter(isString) : []
+  };
+};
+var readBenchmarkResults = async (cwd) => {
+  const directory = join4(cwd, "bench", "reports");
+  const names = await readdir(directory).catch(() => []);
+  const latest = names.filter((name) => name.endsWith("-decisions.json")).toSorted().toReversed().slice(0, MAX_REPORTS);
+  const results = await Promise.all(latest.map(async (name) => parseBenchmarkReport(await readFile(join4(directory, name), "utf-8").catch(() => ""))));
+  return results.filter((result) => result !== undefined);
+};
+
+// src/dashboard/open-browser.ts
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+var browserCommands = (url, platform = process.platform, wsl = Boolean(process.env.WSL_DISTRO_NAME)) => {
+  if (platform === "darwin") {
+    return [["open", url]];
+  }
+  if (platform === "win32") {
+    return [["rundll32", "url.dll,FileProtocolHandler", url]];
+  }
+  return wsl ? [
+    ["wslview", url],
+    ["explorer.exe", url],
+    ["xdg-open", url]
+  ] : [["xdg-open", url]];
+};
+var openBrowser = async (url) => {
+  for (const [file, ...args] of browserCommands(url)) {
+    try {
+      const child = spawn(file, args, { detached: true, stdio: "ignore" });
+      await once(child, "spawn");
+      child.unref();
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+};
+
+// src/dashboard/project-decisions.ts
+import { createHash as createHash4 } from "node:crypto";
+import { readdir as readdir2, readFile as readFile2 } from "node:fs/promises";
+import { join as join5 } from "node:path";
+var RECORD_DIRECTORIES = ["docs/adr", "docs/adrs", "docs/decisions"];
+var MAX_RELEASES = 20;
+var MAX_COMMITS = 200;
+var SHIPPED_SUBJECT = /^(?:(?:feat|refactor|perf)(?:\([^)]*\))?!?|\w+(?:\([^)]*\))?!):/u;
+var TITLE = /^#\s+(?<title>.+)$/mu;
+var INLINE_STATUS = /^(?:[-*]\s*)?\**status\**\s*:\**\s*(?<status>.+)$/imu;
+var STATUS_SECTION = /^##\s+status\s*\n+(?<status>[^\n#]+)/imu;
+var parseRecordedDecision = (path, body) => ({
+  body,
+  id: createHash4("sha256").update(path).digest("hex").slice(0, 20),
+  path,
+  status: (STATUS_SECTION.exec(body)?.groups?.status ?? INLINE_STATUS.exec(body)?.groups?.status)?.trim(),
+  title: TITLE.exec(body)?.groups?.title?.trim() ?? path
+});
+var parseChangelog = (source) => {
+  const releases = [];
+  for (const line of source.split(/\r?\n/u)) {
+    const release = releases.at(-1);
+    if (line.startsWith("## ")) {
+      releases.push({ heading: line.slice(3).trim(), sections: [] });
+    } else if (release && line.startsWith("### ")) {
+      release.sections.push({ items: [], name: line.slice(4).trim() });
+    } else if (release && /^[-*]\s/u.test(line)) {
+      if (release.sections.length === 0) {
+        release.sections.push({ items: [], name: "Changes" });
+      }
+      release.sections.at(-1)?.items.push(line.slice(2).trim());
+    }
+  }
+  return releases.filter(({ sections }) => sections.some(({ items }) => items.length > 0)).slice(0, MAX_RELEASES);
+};
+var shippedCommits = (commits) => commits.filter(({ subject }) => SHIPPED_SUBJECT.test(subject)).slice(0, MAX_COMMITS);
+var readRecords = async (cwd) => {
+  const records = [];
+  for (const directory of RECORD_DIRECTORIES) {
+    const files = await readdir2(join5(cwd, directory), {
+      withFileTypes: true
+    }).catch(() => []);
+    for (const file of files) {
+      if (!file.isFile() || !file.name.endsWith(".md")) {
+        continue;
+      }
+      const path = `${directory}/${file.name}`;
+      const body = await readFile2(join5(cwd, path), "utf-8").catch(() => "");
+      if (body) {
+        records.push(parseRecordedDecision(path, body));
+      }
+    }
+  }
+  return records.toSorted((left, right) => right.path.localeCompare(left.path));
+};
+var readProjectData = async (cwd) => {
+  const [records, changelog, commits] = await Promise.all([
+    readRecords(cwd),
+    readFile2(join5(cwd, "CHANGELOG.md"), "utf-8").catch(() => ""),
+    collectCommitSubjects(cwd)
+  ]);
+  return {
+    commits: shippedCommits(commits),
+    records,
+    releases: parseChangelog(changelog)
+  };
+};
+
+// src/dashboard/server.ts
+import { randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
+import { once as once2 } from "node:events";
+import { createServer } from "node:http";
+
+// src/dashboard/html.ts
+var ENTITIES = new Map([
+  ['"', "&quot;"],
+  ["&", "&amp;"],
+  ["'", "&#39;"],
+  ["<", "&lt;"],
+  [">", "&gt;"]
+]);
+
+class Markup {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+}
+var render = (value) => {
+  if (value === undefined) {
+    return "";
+  }
+  if (value instanceof Markup) {
+    return value.value;
+  }
+  return Array.isArray(value) ? value.map(render).join("") : String(value).replaceAll(/["&'<>]/gu, (match) => ENTITIES.get(match) ?? "");
+};
+var html = (strings, ...values) => new Markup(strings.map((part, index) => index < values.length ? part + render(values[index]) : part).join(""));
+
+// src/dashboard/charts.ts
+var WIDTH = 960;
+var HEIGHT = 200;
+var LEFT = 36;
+var TOP = 10;
+var PLOT_HEIGHT = 160;
+var BASELINE = TOP + PLOT_HEIGHT;
+var MAX_BAR_WIDTH = 24;
+var MAX_AXIS_LABELS = 8;
+var SEGMENT_GAP = 2;
+var barCell = (share) => html`<td class="bar-cell">
+    <svg aria-hidden="true" preserveAspectRatio="none" viewBox="0 0 100 12">
+      <rect
+        class="bar"
+        height="12"
+        width="${Math.max(0, Math.min(1, share)) * 100}" />
+    </svg>
+  </td>`;
+var barTable = (caption, rows, max = Math.max(1, ...rows.map(({ value }) => value))) => html`<table>
+    <thead>
+      <tr>
+        <th scope="col">${caption}</th>
+        <th aria-hidden="true"></th>
+        <th class="number" scope="col">Value</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows.map(({ display, label, value }) => html`<tr>
+            <td>${label}</td>
+            ${barCell(value / max)}
+            <td class="number">${display ?? value}</td>
+          </tr>`)}
+    </tbody>
+  </table>`;
+var axisMaximum = (largest) => {
+  const magnitude = 10 ** Math.floor(Math.log10(Math.max(1, largest)));
+  const step = [1, 2, 4, 5, 10].find((candidate) => candidate * magnitude >= largest);
+  return Math.max(2, (step ?? 10) * magnitude);
+};
+var segmentPath = (x, y, width, height, rounded) => {
+  const radius = rounded ? Math.min(4, height, width / 2) : 0;
+  return `M${x} ${y + height}V${y + radius}Q${x} ${y} ${x + radius} ${y}H${x + width - radius}Q${x + width} ${y} ${x + width} ${y + radius}V${y + height}Z`;
+};
+var column = (bucket, x, width, maximum) => {
+  const visible = GATE_DECISIONS.filter((decision) => bucket[decision] > 0);
+  let top = BASELINE;
+  return visible.map((decision, index) => {
+    const height = bucket[decision] / maximum * PLOT_HEIGHT;
+    top -= height;
+    const gap = index === 0 ? 0 : Math.min(SEGMENT_GAP, height / 2);
+    return html`<path
+      class="${decision}-fill"
+      d="${segmentPath(x, top, width, height - gap, index === visible.length - 1)}" />`;
+  });
+};
+var timelineChart = (buckets, days) => {
+  const maximum = axisMaximum(Math.max(...buckets.map(({ blocked, proceed, revise }) => blocked + proceed + revise)));
+  const band = (WIDTH - LEFT) / buckets.length;
+  const barWidth = Math.min(MAX_BAR_WIDTH, band * 0.7);
+  const labelEvery = Math.ceil(buckets.length / MAX_AXIS_LABELS);
+  const span = days === 1 ? "day" : `${days} days starting`;
+  return html`<div class="legend">
+      ${GATE_DECISIONS.map((decision) => html`<span
+            ><svg aria-hidden="true" viewBox="0 0 10 10">
+              <rect
+                class="${decision}-fill"
+                height="10"
+                rx="2"
+                width="10" /></svg
+            >${decision}</span
+          >`)}
+    </div>
+    <div class="scroll">
+      <svg
+        aria-label="Loop-gate decisions per ${span}"
+        class="timeline"
+        role="group"
+        viewBox="0 0 ${WIDTH} ${HEIGHT}">
+        ${[0, 0.5, 1].map((fraction) => {
+    const y = BASELINE - fraction * PLOT_HEIGHT;
+    return html`<line
+              x1="${LEFT}"
+              x2="${WIDTH}"
+              y1="${y}"
+              y2="${y}" /><text text-anchor="end" x="${LEFT - 8}" y="${y + 4}"
+              >${maximum * fraction}</text
+            >`;
+  })}
+        ${buckets.map((bucket, index) => {
+    const x = LEFT + index * band;
+    const summary = `${bucket.label}: ${GATE_DECISIONS.map((decision) => `${bucket[decision]} ${decision}`).join(", ")}`;
+    return html`${column(bucket, x + (band - barWidth) / 2, barWidth, maximum)}${index % labelEvery === 0 ? html`<text
+                    text-anchor="middle"
+                    x="${x + band / 2}"
+                    y="${BASELINE + 18}"
+                    >${bucket.label.slice(5)}</text
+                  >` : undefined}<rect
+              aria-label="${summary}"
+              class="hit"
+              height="${PLOT_HEIGHT}"
+              role="img"
+              tabindex="0"
+              width="${band}"
+              x="${x}"
+              y="${TOP}"
+              ><title>${summary}</title></rect
+            >`;
+  })}
+      </svg>
+    </div>
+    <details>
+      <summary>Show as table</summary>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">
+                ${days === 1 ? "Day (UTC)" : `${days} days from (UTC)`}
+              </th>
+              ${GATE_DECISIONS.map((decision) => html`<th class="number" scope="col">${decision}</th>`)}
+            </tr>
+          </thead>
+          <tbody>
+            ${buckets.map((bucket) => html`<tr>
+                  <td>${bucket.label}</td>
+                  ${GATE_DECISIONS.map((decision) => html`<td class="number">${bucket[decision]}</td>`)}
+                </tr>`)}
+          </tbody>
+        </table>
+      </div>
+    </details>`;
+};
+
+// src/dashboard/decision-stats.ts
+var DAY_MS = 86400000;
+var MAX_BUCKETS = 30;
+var FILTER_KEYS = ["session", "status", "trigger", "model"];
+var filterValue = (decision, key) => {
+  if (key === "session") {
+    return decision.sessionId;
+  }
+  return decision[key] ?? "unknown";
+};
+var filterDecisions = (decisions, filters) => decisions.filter((decision) => FILTER_KEYS.every((key) => !filters[key] || filterValue(decision, key) === filters[key]));
+var filterOptions = (decisions, key) => {
+  const options = new Map;
+  for (const decision of decisions) {
+    const value = filterValue(decision, key);
+    options.set(value, key === "session" ? decision.sessionLabel : value);
+  }
+  return [...options].map(([value, label]) => ({ label, value }));
+};
+var countBy = (decisions, value) => {
+  const counts = new Map;
+  for (const decision of decisions) {
+    const key = value(decision);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return [...counts].map(([label, count]) => ({ count, label })).toSorted((left, right) => right.count - left.count);
+};
+var statusCounts = (decisions) => {
+  const counts = Object.fromEntries(DECISION_STATUSES.map((status) => [status, 0]));
+  for (const { status } of decisions) {
+    counts[status] += 1;
+  }
+  return counts;
+};
+var knownCost = (decisions) => {
+  let calls = 0;
+  let total = 0;
+  for (const { usage } of decisions) {
+    if (usage?.cost !== undefined) {
+      calls += 1;
+      total += usage.cost;
+    }
+  }
+  return { calls, total };
+};
+var dayStart = (time) => Math.floor(time / DAY_MS) * DAY_MS;
+var gateTimeline = (decisions) => {
+  const gates = decisions.flatMap(({ status, timestamp }) => {
+    const decision = GATE_DECISIONS.find((value) => value === status);
+    const time = Date.parse(timestamp);
+    return decision && Number.isFinite(time) ? [{ decision, time }] : [];
+  });
+  if (gates.length === 0) {
+    return { buckets: [], days: 1 };
+  }
+  let earliest = Infinity;
+  let latest = -Infinity;
+  for (const { time } of gates) {
+    earliest = Math.min(earliest, time);
+    latest = Math.max(latest, time);
+  }
+  const first = dayStart(earliest);
+  const last = dayStart(latest);
+  const totalDays = (last - first) / DAY_MS + 1;
+  const days = Math.ceil(totalDays / MAX_BUCKETS);
+  const buckets = Array.from({ length: Math.ceil(totalDays / days) }, (_value, index) => ({
+    blocked: 0,
+    label: new Date(first + index * days * DAY_MS).toISOString().slice(0, 10),
+    proceed: 0,
+    revise: 0
+  }));
+  for (const { decision, time } of gates) {
+    buckets[Math.floor((time - first) / (days * DAY_MS))][decision] += 1;
+  }
+  return { buckets, days };
+};
+
+// src/dashboard/styles.ts
+var DASHBOARD_STYLES = `
+:root {
+  color-scheme: light dark;
+  --page: #f9f9f9; --surface: #fff; --ink: #191919; --muted: #666; --line: #e7e7e7;
+  --accent: #2370cd; --bar: #257de0;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --muted: #9c9c9c; --line: #303030;
+    --accent: #6aabf1; --bar: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.5 system-ui, sans-serif; }
+main, header { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+header { padding-top: 24px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+h3 { font-size: 14px; margin: 16px 0 4px; }
+p { margin: 0 0 12px; }
+a { color: var(--accent); }
+a:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible, rect:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.muted { color: var(--muted); }
+.path { overflow-wrap: anywhere; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 16px 0 20px; border-bottom: 1px solid var(--line); }
+nav a { padding: 8px 0; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; }
+nav a[aria-current] { color: var(--ink); border-color: var(--accent); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; min-width: 0; }
+.tiles, .columns { display: grid; gap: 16px; margin-bottom: 16px; }
+.tiles .card, .columns .card { margin-bottom: 0; }
+.tiles { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.columns { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); }
+.value { font-size: 28px; font-weight: 600; line-height: 1.25; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+tbody tr:last-child > * { border-bottom: 0; }
+.number { text-align: right; font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+.bar-cell { width: 45%; vertical-align: middle; }
+.bar-cell svg { display: block; width: 100%; height: 12px; }
+.bar { fill: var(--bar); }
+.status { white-space: nowrap; }
+.status::before { display: inline-block; width: 1.4em; font-weight: 700; content: "\\2022"; color: var(--muted); }
+.status.proceed::before { content: "\\2713"; color: var(--good); }
+.status.revise::before { content: "\\21BB"; }
+.status.blocked::before { content: "\\2715"; color: var(--critical); }
+.status.failed::before { content: "!"; color: var(--critical); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; color: var(--muted); }
+.legend svg { width: 10px; height: 10px; margin-right: 6px; }
+.timeline { display: block; width: 100%; min-width: 800px; }
+.timeline text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.timeline line { stroke: var(--line); }
+.proceed-fill { fill: var(--good); } .revise-fill { fill: var(--warning); } .blocked-fill { fill: var(--critical); }
+.hit { fill: transparent; } .hit:hover { fill: var(--ink); fill-opacity: .06; }
+form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 16px; }
+label { display: grid; gap: 4px; color: var(--muted); max-width: 100%; }
+label::first-letter { text-transform: uppercase; }
+select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; max-width: 260px; }
+button { cursor: pointer; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font: 13px/1.6 ui-monospace, monospace; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; margin: 0; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+ul { margin: 0; padding-left: 20px; } li { overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+.notice { border-left: 3px solid var(--warning); }
+#refresh { position: fixed; right: 20px; bottom: 20px; box-shadow: 0 2px 12px rgb(0 0 0 / .2); }
+#refresh[hidden] { display: none; }
+`;
+var REFRESH_SCRIPT = `
+const button = document.getElementById("refresh");
+button.addEventListener("click", () => location.reload());
+const poll = async () => {
+  if (document.visibilityState === "visible") {
+    try {
+      const response = await fetch("/revision");
+      if (response.ok && (await response.text()) !== button.dataset.revision) button.hidden = false;
+    } catch {
+      button.disabled = true;
+      button.textContent = "Dashboard stopped. Run /advisor-dashboard again.";
+      button.hidden = false;
+      return;
+    }
+  }
+  setTimeout(poll, 15000);
+};
+setTimeout(poll, 15000);
+`;
+
+// src/dashboard/layout.ts
+var TABS = [
+  { label: "Advisor decisions", path: "/" },
+  { label: "Advice outcomes", path: "/outcomes" },
+  { label: "Benchmark", path: "/benchmark" },
+  { label: "Project decisions", path: "/project" }
+];
+var formatTime = (value) => {
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toLocaleString("en", {
+    dateStyle: "medium",
+    timeStyle: "short"
+  }) : "unknown";
+};
+var formatCost2 = (value) => {
+  if (value === undefined) {
+    return "unknown";
+  }
+  return `$${value.toFixed(value > 0 && value < 1 ? 4 : 2)}`;
+};
+var page = (frame, active, title, body) => html`<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <meta content="width=device-width, initial-scale=1" name="viewport" />
+        <title>${title} · Advisor dashboard</title>
+        <style nonce="${frame.nonce}">
+          ${new Markup(DASHBOARD_STYLES)}
+        </style>
+      </head>
+      <body>
+        <header>
+          <h1>Advisor dashboard</h1>
+          <div class="muted path">${frame.project}</div>
+          <nav aria-label="Views">
+            ${TABS.flatMap(({ label, path }) => path === "/benchmark" && !frame.hasBenchmark ? [] : [html`<a href="${path}" ${path === active ? html` aria-current="page"` : undefined}>${label}</a>`])}
+          </nav>
+        </header>
+        <main>${body}</main>
+        <button
+          data-revision="${frame.revision}"
+          hidden
+          id="refresh"
+          type="button">
+          New decisions. Refresh
+        </button>
+        <script nonce="${frame.nonce}">
+          ${new Markup(REFRESH_SCRIPT)};
+        </script>
+      </body>
+    </html>`.value;
+
+// src/dashboard/advisor-view.ts
+var PAGE_SIZE = 100;
+var tile = (label, value, note) => html`<div class="card">
+    <div class="muted">${label}</div>
+    <div class="value">${value}</div>
+    <div class="muted">${note}</div>
+  </div>`;
+var statusLabel = ({ status }) => html`<span class="status ${status}">${status}</span>`;
+var outcomeLabel = ({ outcome }) => outcome ? `${outcome.adoption}, validation ${outcome.validationStatus}` : "not recorded";
+var filterForm = (decisions, filters) => html`<form action="/" method="get">
+    ${FILTER_KEYS.map((key) => html`<label
+          >${key}<select name="${key}">
+            <option value="">All</option>
+            ${filterOptions(decisions, key).map(({ label, value }) => html`<option${filters[key] === value ? html` selected` : undefined} value="${value}">${label}</option>`)}
+          </select></label
+        >`)}<button type="submit">Apply</button><a href="/">Clear</a>
+  </form>`;
+var pageLink = (filters, index, label) => {
+  const query = new URLSearchParams;
+  for (const key of FILTER_KEYS) {
+    const value = filters[key];
+    if (value) {
+      query.set(key, value);
+    }
+  }
+  query.set("page", String(index));
+  return html`<a href="/?${query.toString()}">${label}</a> `;
+};
+var decisionTable = (decisions, filters, requestedPage) => {
+  const pages = Math.max(1, Math.ceil(decisions.length / PAGE_SIZE));
+  const current = Math.min(requestedPage, pages);
+  const visible = decisions.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
+  return html`<div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Time</th>
+            <th scope="col">Decision</th>
+            <th scope="col">Trigger</th>
+            <th scope="col">Effect</th>
+            <th scope="col">Model</th>
+            <th scope="col">Session</th>
+            <th class="number" scope="col">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${visible.map((decision) => html`<tr>
+                <td class="nowrap">
+                  <a href="/decision/${decision.id}"
+                    >${formatTime(decision.timestamp)}</a
+                  >
+                </td>
+                <td>${statusLabel(decision)}</td>
+                <td>${decision.trigger}</td>
+                <td>${decision.effect ?? "–"}</td>
+                <td>${decision.model ?? "unknown"}</td>
+                <td>${decision.sessionLabel}</td>
+                <td class="number">${formatCost2(decision.usage?.cost)}</td>
+              </tr>`)}
+        </tbody>
+      </table>
+    </div>
+    ${pages > 1 ? html`<p>
+            ${current > 1 ? pageLink(filters, current - 1, "Newer") : undefined}${current < pages ? pageLink(filters, current + 1, "Older") : undefined}<span
+              class="muted"
+              >Page ${current} of ${pages}</span
+            >
+          </p>` : undefined}`;
+};
+var scanNotice = ({ malformedLines, unreadableFiles }) => malformedLines + unreadableFiles > 0 ? html`<div class="card notice">
+        Some history could not be read: ${malformedLines} malformed lines and
+        ${unreadableFiles} session files were skipped.
+      </div>` : undefined;
+var advisorView = (data, filters, requestedPage) => {
+  if (data.decisions.length === 0) {
+    return html`${scanNotice(data)}
+      <div class="card">
+        <h2>No Advisor decisions yet</h2>
+        <p>
+          Decisions appear here after the Advisor reviews work in a saved
+          session for this project. ${data.sessionCount} saved sessions were
+          checked.
+        </p>
+      </div>`;
+  }
+  const decisions = filterDecisions(data.decisions, filters);
+  const counts = statusCounts(decisions);
+  const gates = decisions.filter(({ kind }) => kind === "gate");
+  const cost = knownCost(decisions);
+  const { buckets, days } = gateTimeline(decisions);
+  return html`${scanNotice(data)}${filterForm(data.decisions, filters)}
+    <div class="tiles">
+      ${tile("Gate decisions", counts.proceed + counts.revise + counts.blocked, `${counts.proceed} proceed, ${counts.revise} revise`)}${tile("Blocked", counts.blocked, "gate decisions")}${tile("Consultations", counts.advised, `${counts.skipped} skipped, ${counts.failed} failed reviews`)}${tile("Known cost", cost.calls > 0 ? formatCost2(cost.total) : "unknown", `reported by ${cost.calls} of ${decisions.length}`)}
+    </div>
+    <section class="card">
+      <h2>Loop-gate decisions over time</h2>
+      ${buckets.length > 0 ? timelineChart(buckets, days) : html`<p class="muted">
+              No loop-gate decisions match these filters.
+            </p>`}
+    </section>
+    <div class="columns">
+      <section class="card">
+        ${barTable("Trigger", countBy(decisions, ({ trigger }) => trigger).map(({ count, label }) => ({
+    label,
+    value: count
+  })))}
+      </section>
+      ${gates.length > 0 ? html`<section class="card">
+              ${barTable("Gate effect", countBy(gates, ({ effect }) => effect ?? "unknown").map(({ count, label }) => ({ label, value: count })))}
+            </section>` : undefined}
+    </div>
+    <section class="card">
+      <h2>All decisions (${decisions.length})</h2>
+      ${decisionTable(decisions, filters, requestedPage)}
+    </section>`;
+};
+var decisionView = (decision) => {
+  const { usage } = decision;
+  return html`<p><a href="/">Back to decisions</a></p>
+    <section class="card">
+      <h2>${statusLabel(decision)}</h2>
+      <dl>
+        <dt>Time</dt>
+        <dd>${formatTime(decision.timestamp)}</dd>
+        <dt>Trigger</dt>
+        <dd>${decision.trigger}</dd>
+        ${decision.kind === "gate" ? html`<dt>Effect</dt>
+                <dd>${decision.effect ?? "unknown"}</dd>` : undefined}${decision.failure ? html`<dt>Failure</dt>
+                <dd>${decision.failure}</dd>` : undefined}
+        <dt>Model</dt>
+        <dd>${decision.model ?? "unknown"}</dd>
+        <dt>Session</dt>
+        <dd>${decision.sessionLabel}</dd>
+        <dt>Tokens</dt>
+        <dd>
+          ${usage?.input ?? "unknown"} in, ${usage?.output ?? "unknown"} out
+        </dd>
+        <dt>Cost</dt>
+        <dd>${formatCost2(usage?.cost)}</dd>
+        ${decision.kind === "consultation" ? html`<dt>Outcome</dt>
+                <dd>${outcomeLabel(decision)}</dd>` : undefined}
+      </dl>
+    </section>
+    <section class="card">
+      <h2>Question</h2>
+      <pre>
+${decision.question ? redactSecrets(decision.question) : "Not recorded"}</pre>
+    </section>
+    <section class="card">
+      <h2>Advisor response</h2>
+      <pre>
+${decision.response ? redactSecrets(decision.response) : "Not recorded"}</pre>
+    </section>`;
+};
+
+// src/outcomes.ts
+import { createHmac, randomBytes } from "node:crypto";
+import {
+  appendFile,
+  chmod,
+  link,
+  mkdir,
+  open as open4,
+  readFile as readFile3,
+  stat,
+  unlink,
+  writeFile
+} from "node:fs/promises";
+import { join as join6 } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { getAgentDir as getAgentDir4 } from "@earendil-works/pi-coding-agent";
+var ADOPTIONS = [
+  "followed",
+  "not-followed",
+  "unknown"
+];
+var VALIDATIONS = [
+  "passed",
+  "failed",
+  "not-run",
+  "unknown"
+];
+var OUTCOME_TRIGGERS = [
+  "manual",
+  "executor-requested",
+  "turn-gate",
+  "repeated-tool-call"
+];
+var MAX_LOG_BYTES = 1024 * 1024;
+var OUTCOME_LOG_MAX_BYTES = MAX_LOG_BYTES;
+var statePath = () => join6(getAgentDir4(), "advisor-outcomes-salt");
+var outcomeLogPath = () => join6(getAgentDir4(), "advisor-outcomes.jsonl");
+var isErrnoException = (error) => error instanceof Error && "code" in error;
+var salt = async () => {
+  const path = statePath();
+  await mkdir(getAgentDir4(), { mode: 448, recursive: true });
+  for (let attempt = 0;attempt < 20; attempt += 1) {
+    try {
+      const existing = await readFile3(path);
+      if (existing.length === 32) {
+        return existing;
+      }
+      await unlink(path);
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "ENOENT") {
+        throw error;
+      }
+    }
+    const value = randomBytes(32);
+    const temporary = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.${attempt}`;
+    await writeFile(temporary, value, { mode: 384 });
+    try {
+      await link(temporary, path);
+      return value;
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") {
+        throw error;
+      }
+    } finally {
+      await unlink(temporary).catch(() => {
+        return;
+      });
+    }
+  }
+  throw new Error("Advisor outcome salt initialization did not complete.");
+};
+var sameFile = (left, right) => left.dev === right.dev && left.ino === right.ino;
+var withOutcomeLock = async (run) => {
+  const lockPath = `${outcomeLogPath()}.lock`;
+  for (let attempt = 0;attempt < 200; attempt += 1) {
+    try {
+      const lock = await open4(lockPath, "wx", 384);
+      const identity = await lock.stat();
+      try {
+        return await run();
+      } finally {
+        await lock.close();
+        const current = await stat(lockPath).catch(() => {
+          return;
+        });
+        if (current && sameFile(identity, current)) {
+          await unlink(lockPath).catch(() => {
+            return;
+          });
+        }
+      }
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== "EEXIST") {
+        throw error;
+      }
+      const observed = await stat(lockPath).catch(() => {
+        return;
+      });
+      if (observed && Date.now() - observed.mtimeMs > 30000) {
+        const current = await stat(lockPath).catch(() => {
+          return;
+        });
+        if (current && sameFile(observed, current)) {
+          await unlink(lockPath).catch(() => {
+            return;
+          });
+        }
+        continue;
+      }
+      await sleep(5);
+    }
+  }
+  throw new Error("Timed out waiting to append an Advisor outcome.");
+};
+var adviceDigest = (advice, key) => createHmac("sha256", key).update(advice).digest("hex").slice(0, 16);
+var appendOutcome = async (record) => {
+  const path = outcomeLogPath();
+  await mkdir(getAgentDir4(), { mode: 448, recursive: true });
+  return withOutcomeLock(async () => {
+    const next = {
+      adoption: record.adoption,
+      adviceHash: adviceDigest(record.advice, await salt()),
+      timestamp: new Date().toISOString(),
+      trigger: record.trigger,
+      v: 1,
+      validationStatus: record.validationStatus
+    };
+    const line = `${JSON.stringify(next)}
+`;
+    const currentBytes = await stat(path).then((value) => value.size).catch((error) => {
+      if (error.code === "ENOENT") {
+        return 0;
+      }
+      throw error;
+    });
+    const overflow = currentBytes + Buffer.byteLength(line) > MAX_LOG_BYTES;
+    await (overflow ? writeFile(path, line, { encoding: "utf-8", mode: 384 }) : appendFile(path, line, { encoding: "utf-8", mode: 384 }));
+    await chmod(path, 384);
+    return next;
+  });
+};
+
+// src/dashboard/other-views.ts
+var percent = (value) => `${(value * 100).toFixed(1)}%`;
+var outcomeMatrix = (count) => html`<div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th scope="col">Advice</th>
+          ${VALIDATIONS.map((validation) => html`<th class="number" scope="col">Validation ${validation}</th>`)}
+        </tr>
+      </thead>
+      <tbody>
+        ${ADOPTIONS.map((adoption) => html`<tr>
+              <th scope="row">${adoption}</th>
+              ${VALIDATIONS.map((validation) => html`<td class="number">${count(adoption, validation)}</td>`)}
+            </tr>`)}
+      </tbody>
+    </table>
+  </div>`;
+var outcomesView = (outcomes, ledger) => html`<section class="card">
+      <h2>This project (${outcomes.length})</h2>
+      ${outcomes.length > 0 ? outcomeMatrix((adoption, validation) => outcomes.filter((outcome) => outcome.adoption === adoption && outcome.validationStatus === validation).length) : html`<p>
+              No outcomes are recorded in this project's saved sessions. Turn on
+              outcome logging in /advisor-settings to collect them.
+            </p>`}
+    </section>
+    <section class="card">
+      <h2>All projects (${ledger.total})</h2>
+      <p class="muted">
+        From the local outcome ledger, which does not record which project an
+        outcome came
+        from.${ledger.malformedLines > 0 ? ` ${ledger.malformedLines} malformed lines were skipped.` : ""}
+      </p>
+      ${ledger.total > 0 ? html`${outcomeMatrix((adoption, validation) => {
+  const row = Object.entries(ledger.validationByAdoption).find(([key]) => key === adoption)?.[1];
+  const key = validation === "not-run" ? "notRun" : validation;
+  return Object.entries(row ?? {}).find(([name]) => name === key)?.[1] ?? 0;
+})}
+              <p class="muted">
+                ${formatTime(ledger.firstTimestamp ?? "")} to
+                ${formatTime(ledger.lastTimestamp ?? "")}
+              </p>` : html`<p>The ledger is empty.</p>`}
+    </section>`;
+var armRows = (arms, key) => arms.flatMap((arm) => {
+  const value = arm[key];
+  return value === undefined ? [] : [{ display: percent(value), label: arm.name, value }];
+});
+var benchmarkView = (results) => html`${results.map((result) => html`<section class="card${result.status === "PASS" ? "" : " notice"}">
+        <h2>${result.status} · ${formatTime(result.generatedAt)}</h2>
+        <p class="muted">
+          ${result.live ? "Live models" : "Offline run"}${result.status === "PASS" ? "" : ". Do not use these numbers as a result."}
+        </p>
+        ${result.arms.length > 0 ? html`<div class="columns">
+                <div>
+                  ${barTable("Catch rate (higher is better)", armRows(result.arms, "catchRate"), 1)}
+                </div>
+                <div>
+                  ${barTable("False-alarm rate (lower is better)", armRows(result.arms, "falseAlarmRate"), 1)}
+                </div>
+              </div>` : html`<p>No arm scores were recorded.</p>`}${result.warnings.length > 0 ? html`<h3>Warnings</h3>
+                <ul>
+                  ${result.warnings.map((warning) => html`<li>${warning}</li>`)}
+                </ul>` : undefined}
+      </section>`)}`;
+var projectView = ({ commits, records, releases }) => html`<section class="card">
+      <h2>Recorded decisions (${records.length})</h2>
+      ${records.length > 0 ? html`<ul>
+              ${records.map(({ id, path, status, title }) => html`<li><a href="/record/${id}">${title}</a> <span class="muted">${status ? `${status} · ` : ""}${path}</span></li>`)}
+            </ul>` : html`<p>
+              No decision records found in docs/adr, docs/adrs or
+              docs/decisions.
+            </p>`}
+    </section>
+    <section class="card">
+      <h2>Shipped changes by release</h2>
+      <p class="muted">
+        From CHANGELOG.md. These are changes, not formal decision records.
+      </p>
+      ${releases.length > 0 ? releases.map(({ heading, sections }) => html`<details>
+                  <summary>
+                    ${heading}
+                    <span class="muted"
+                      >(${sections.reduce((total, { items }) => total + items.length, 0)})</span
+                    >
+                  </summary>
+                  ${sections.map(({ items, name }) => html`<h3>${name}</h3>
+                        <ul>
+                          ${items.map((item) => html`<li>${item}</li>`)}
+                        </ul>`)}
+                </details>`) : html`<p>No changelog entries found.</p>`}
+    </section>
+    <section class="card">
+      <h2>Feature, refactor and breaking commits (${commits.length})</h2>
+      ${commits.length > 0 ? html`<details>
+              <summary>Show commits</summary>
+              <div class="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Date</th>
+                      <th scope="col">Commit</th>
+                      <th scope="col">Change</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${commits.map(({ date, hash, subject }) => html`<tr>
+                          <td class="nowrap">${date.slice(0, 10)}</td>
+                          <td>${hash}</td>
+                          <td>${subject}</td>
+                        </tr>`)}
+                  </tbody>
+                </table>
+              </div>
+            </details>` : html`<p>No matching commits found.</p>`}
+    </section>`;
+var recordView = ({ body, path, title }) => html`<p><a href="/project">Back to project decisions</a></p>
+    <section class="card">
+      <h2>${title}</h2>
+      <p class="muted">${path}</p>
+      <pre>${redactSecrets(body)}</pre>
+    </section>`;
+
+// src/dashboard/server.ts
+var LAUNCH_CODE_TTL_MS = 60000;
+var token = () => randomBytes2(32).toString("base64url");
+var sameToken = (left, right) => {
+  const leftBytes = Buffer.from(left);
+  const rightBytes = Buffer.from(right);
+  return leftBytes.length === rightBytes.length && timingSafeEqual(leftBytes, rightBytes);
+};
+var cookieValue = (request, name) => request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
+var send = (response, status, body, headers = {}) => {
+  response.writeHead(status, {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    "Content-Type": "text/plain; charset=utf-8",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    ...headers
+  });
+  response.end(body);
+};
+var filtersFrom = (query) => Object.fromEntries(FILTER_KEYS.flatMap((key) => {
+  const value = query.get(key);
+  return value ? [[key, value]] : [];
+}));
+var viewFor = async (url, data, sources) => {
+  const [, section, id] = url.pathname.split("/");
+  switch (url.pathname) {
+    case "/": {
+      const requested = Number(url.searchParams.get("page"));
+      return {
+        body: advisorView(data, filtersFrom(url.searchParams), Number.isSafeInteger(requested) && requested > 0 ? requested : 1),
+        tab: "/",
+        title: "Decisions"
+      };
+    }
+    case "/outcomes": {
+      return {
+        body: outcomesView(data.outcomes, await sources.ledger()),
+        tab: "/outcomes",
+        title: "Outcomes"
+      };
+    }
+    case "/benchmark": {
+      return {
+        body: benchmarkView(await sources.benchmark()),
+        tab: "/benchmark",
+        title: "Benchmark"
+      };
+    }
+    case "/project": {
+      return {
+        body: projectView(await sources.project()),
+        tab: "/project",
+        title: "Project"
+      };
+    }
+    default: {
+      break;
+    }
+  }
+  if (section === "decision") {
+    const decision = data.decisions.find((candidate) => candidate.id === id);
+    return decision && { body: decisionView(decision), tab: "/", title: "Decision" };
+  }
+  if (section === "record") {
+    const { records } = await sources.project();
+    const record = records.find((candidate) => candidate.id === id);
+    return record && {
+      body: recordView(record),
+      tab: "/project",
+      title: record.title
+    };
+  }
+  return;
+};
+var startDashboardServer = async ({
+  now = Date.now,
+  project,
+  sources
+}) => {
+  const launchCodes = new Map;
+  const session = token();
+  let host = "";
+  let cookieName = "";
+  const redeem = (code) => {
+    const expiresAt = launchCodes.get(code);
+    launchCodes.delete(code);
+    return expiresAt !== undefined && now() <= expiresAt;
+  };
+  const respond = async (request, response) => {
+    if (request.headers.host !== host) {
+      send(response, 421, "Unexpected host.");
+      return;
+    }
+    if (request.method !== "GET") {
+      send(response, 405, "Method not allowed.", { Allow: "GET" });
+      return;
+    }
+    const url = new URL(request.url ?? "/", `http://${host}`);
+    if (url.pathname.startsWith("/launch/")) {
+      if (redeem(url.pathname.slice("/launch/".length))) {
+        send(response, 303, "", {
+          Location: "/",
+          "Set-Cookie": `${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/`
+        });
+      } else {
+        send(response, 403, "This link has expired or was already used. Run /advisor-dashboard again.");
+      }
+      return;
+    }
+    if (!sameToken(cookieValue(request, cookieName) ?? "", session)) {
+      send(response, 403, "Run /advisor-dashboard to open the dashboard.");
+      return;
+    }
+    const data = await sources.advisor();
+    const revision = advisorRevision(data);
+    if (url.pathname === "/revision") {
+      send(response, 200, revision);
+      return;
+    }
+    const view = await viewFor(url, data, sources);
+    if (!view) {
+      send(response, 404, "Not found.");
+      return;
+    }
+    const nonce = randomBytes2(16).toString("base64");
+    const benchmark = await sources.benchmark();
+    const body = page({ hasBenchmark: benchmark.length > 0, nonce, project, revision }, view.tab, view.title, view.body);
+    send(response, 200, body, {
+      "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+      "Content-Type": "text/html; charset=utf-8"
+    });
+  };
+  const server = createServer(async (request, response) => {
+    try {
+      await respond(request, response);
+    } catch {
+      if (!response.headersSent) {
+        send(response, 500, "The dashboard could not read this data.");
+      }
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once2(server, "listening");
+  const address = server.address();
+  if (!isRecordOf(address)) {
+    server.close();
+    throw new Error("The dashboard server has no local port.");
+  }
+  host = `127.0.0.1:${address.port}`;
+  cookieName = `advisor_dashboard_${address.port}`;
+  server.unref();
+  return {
+    close: () => {
+      launchCodes.clear();
+      server.close();
+      server.closeAllConnections();
+    },
+    launchUrl: () => {
+      for (const [code, expiresAt] of launchCodes) {
+        if (expiresAt < now()) {
+          launchCodes.delete(code);
+        }
+      }
+      const code = token();
+      launchCodes.set(code, now() + LAUNCH_CODE_TTL_MS);
+      return `http://${host}/launch/${code}`;
+    }
+  };
+};
+
+// src/dashboard/session-reader.ts
+import { createReadStream } from "node:fs";
+import { readdir as readdir3, realpath as realpath4, stat as stat2 } from "node:fs/promises";
+import { join as join7, resolve as resolve4 } from "node:path";
+var HEADER_SCAN_LINES = 5;
+var RELEVANT_LINE = /advisor|"type"\s*:\s*"session_info"/u;
+var canonicalPath = async (path) => {
+  try {
+    return await realpath4(path);
+  } catch {
+    return resolve4(path);
+  }
+};
+var readLines = async function* readLines(path) {
+  let pending = [];
+  for await (const chunk of createReadStream(path, { encoding: "utf-8" })) {
+    const parts = String(chunk).split(`
+`);
+    pending.push(parts[0]);
+    for (const part of parts.slice(1)) {
+      yield pending.join("");
+      pending = [part];
+    }
+  }
+  const last = pending.join("");
+  if (last) {
+    yield last;
+  }
+};
+var parseLine = (line) => {
+  try {
+    const value = JSON.parse(line);
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return;
+  }
+};
+var sessionFromHeader = async (header, cwd) => {
+  if (!isString(header.id) || !isString(header.cwd) || await canonicalPath(header.cwd) !== cwd) {
+    return;
+  }
+  return {
+    entries: [],
+    id: header.id,
+    malformedLines: 0,
+    name: isString(header.title) ? header.title : undefined,
+    startedAt: isString(header.timestamp) ? header.timestamp : ""
+  };
+};
+var readSession = async (path, cwd) => {
+  let session;
+  let lineNumber = 0;
+  for await (const line of readLines(path)) {
+    lineNumber += 1;
+    if (!session) {
+      const header = parseLine(line);
+      if (header?.type === "session") {
+        session = await sessionFromHeader(header, cwd);
+        if (!session) {
+          return;
+        }
+      } else if (lineNumber >= HEADER_SCAN_LINES) {
+        return;
+      }
+      continue;
+    }
+    if (!RELEVANT_LINE.test(line)) {
+      continue;
+    }
+    const entry = parseLine(line);
+    if (!entry) {
+      session.malformedLines += 1;
+    } else if (entry.type === "session_info" && isString(entry.name)) {
+      session.name = entry.name;
+    } else if (entry.type === "message" || entry.type === "custom_message") {
+      session.entries.push(entry);
+    }
+  }
+  return session;
+};
+var createSessionReader = (sessionDir, cwd) => {
+  const cache = new Map;
+  const read = async (path) => {
+    const { mtimeMs, size } = await stat2(path);
+    const cached = cache.get(path);
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      return cached.session;
+    }
+    const session = await readSession(path, await canonicalPath(cwd));
+    cache.set(path, { mtimeMs, session, size });
+    return session;
+  };
+  return async () => {
+    const names = sessionDir ? await readdir3(sessionDir).catch((error) => {
+      if (error.code === "ENOENT") {
+        return [];
+      }
+      throw error;
+    }) : [];
+    const sessions = [];
+    let unreadableFiles = 0;
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) {
+        continue;
+      }
+      try {
+        const session = await read(join7(sessionDir, name));
+        if (session) {
+          sessions.push(session);
+        }
+      } catch {
+        unreadableFiles += 1;
+      }
+    }
+    sessions.sort((left, right) => left.startedAt.localeCompare(right.startedAt));
+    return { sessions, unreadableFiles };
+  };
+};
+
+// src/outcome-stats.ts
+import { readFile as readFile4 } from "node:fs/promises";
+var ADOPTION_SET = new Set(ADOPTIONS);
+var VALIDATION_SET = new Set(VALIDATIONS);
+var TRIGGER_SET = new Set(OUTCOME_TRIGGERS);
+var isErrnoException2 = (error) => error instanceof Error && "code" in error;
+var isOutcomeRecord = (value) => isRecord(value) && value.v === 1 && isString(value.adoption) && ADOPTION_SET.has(value.adoption) && isString(value.adviceHash) && isString(value.timestamp) && Number.isFinite(Date.parse(value.timestamp)) && isString(value.trigger) && TRIGGER_SET.has(value.trigger) && isString(value.validationStatus) && VALIDATION_SET.has(value.validationStatus);
+var parseOutcomeLog = (text) => {
+  const records = [];
+  let malformedLines = 0;
+  for (const line of text.split(/\r?\n/u)) {
+    if (!line.trim()) {
+      continue;
+    }
+    try {
+      const value = JSON.parse(line);
+      if (isOutcomeRecord(value)) {
+        records.push(value);
+      } else {
+        malformedLines += 1;
+      }
+    } catch {
+      malformedLines += 1;
+    }
+  }
+  return { malformedLines, missing: false, records };
+};
+var readOutcomeLog = async (path = outcomeLogPath()) => {
+  try {
+    return parseOutcomeLog(await readFile4(path, "utf-8"));
+  } catch (error) {
+    if (isErrnoException2(error) && error.code === "ENOENT") {
+      return { malformedLines: 0, missing: true, records: [] };
+    }
+    throw error;
+  }
+};
+var emptyValidationStats = () => ({
+  failed: 0,
+  notRun: 0,
+  passed: 0,
+  total: 0,
+  unknown: 0
+});
+var aggregateOutcomeRecords = (records, malformedLines = 0) => {
+  const adoption = Object.fromEntries(ADOPTIONS.map((value) => [value, 0]));
+  const byTrigger = Object.fromEntries(OUTCOME_TRIGGERS.map((value) => [value, 0]));
+  const validationByAdoption = Object.fromEntries(ADOPTIONS.map((value) => [value, emptyValidationStats()]));
+  const adviceHashes = new Set;
+  let first;
+  let last;
+  for (const record of records) {
+    adoption[record.adoption] += 1;
+    byTrigger[record.trigger] += 1;
+    adviceHashes.add(record.adviceHash);
+    const validation = validationByAdoption[record.adoption];
+    validation.total += 1;
+    validation[record.validationStatus === "not-run" ? "notRun" : record.validationStatus] += 1;
+    const time = Date.parse(record.timestamp);
+    if (!first || time < first.time) {
+      first = { time, timestamp: record.timestamp };
+    }
+    if (!last || time > last.time) {
+      last = { time, timestamp: record.timestamp };
+    }
+  }
+  for (const value of Object.values(validationByAdoption)) {
+    const validated = value.passed + value.failed;
+    if (validated > 0) {
+      value.passRate = value.passed / validated;
+    }
+  }
+  return {
+    adoption,
+    byTrigger,
+    distinctAdvices: adviceHashes.size,
+    firstTimestamp: first?.timestamp,
+    lastTimestamp: last?.timestamp,
+    malformedLines,
+    total: records.length,
+    validationByAdoption
+  };
+};
+
+// src/commands/dashboard.ts
+var startForProject = (cwd, sessionDir) => {
+  const readSessions = createSessionReader(sessionDir, cwd);
+  return startDashboardServer({
+    project: cwd,
+    sources: {
+      advisor: async () => collectAdvisorData(await readSessions()),
+      benchmark: () => readBenchmarkResults(cwd),
+      ledger: async () => {
+        const log = await readOutcomeLog();
+        return aggregateOutcomeRecords(log.records, log.malformedLines);
+      },
+      project: () => readProjectData(cwd)
+    }
+  });
+};
+var registerDashboardCommand = (runtime, open = openBrowser) => {
+  let running;
+  let runningFor = "";
+  const close = async () => {
+    const closing = running;
+    running = undefined;
+    const server = await closing?.catch(() => {
+      return;
+    });
+    server?.close();
+  };
+  runtime.pi.registerCommand("advisor-dashboard", {
+    description: "Open a local web dashboard of decisions for this project",
+    handler: async (_args, ctx) => {
+      if (!ctx.hasUI) {
+        return;
+      }
+      try {
+        const sessionDir = ctx.sessionManager.getSessionDir();
+        const target = `${ctx.cwd}\x00${sessionDir}`;
+        if (running && runningFor !== target) {
+          await close();
+        }
+        runningFor = target;
+        running ??= startForProject(ctx.cwd, sessionDir);
+        const server = await running;
+        const opened = await open(server.launchUrl());
+        const prefix = opened ? t("dashboard.opening.prefix", "Opening the Advisor dashboard. If no page appears, use this link within 60 seconds:") : t("dashboard.manual.prefix", "Open the Advisor dashboard with this link within 60 seconds:");
+        notify(ctx, `${prefix} ${server.launchUrl()}`, "info");
+      } catch (error) {
+        running = undefined;
+        const message = error instanceof Error ? error.message : String(error);
+        notify(ctx, `${t("dashboard.failed.prefix", "Could not open the Advisor dashboard:")} ${message}`, "error");
+      }
+    }
+  });
+  return { close };
+};
+
 // src/commands/lifecycle.ts
-var registerCommandLifecycle = (runtime, activateAdvisor) => {
+var registerCommandLifecycle = (runtime, activateAdvisor, closeDashboard) => {
   runtime.pi.on("session_start", async (_event, ctx) => {
     runtime.noteAdvisorToolsStateChange();
     runtime.advisorSessionState.sessionToolsEnabled = false;
@@ -16195,7 +17784,7 @@ var registerCommandLifecycle = (runtime, activateAdvisor) => {
       runtime.updateSameModelNotice(ctx, event.model);
     }
   });
-  runtime.pi.on("session_shutdown", (_event, ctx) => {
+  runtime.pi.on("session_shutdown", async (_event, ctx) => {
     runtime.noteAdvisorToolsStateChange();
     clearSessionActivationOverrides(ctx);
     if (ctx.hasUI) {
@@ -16215,6 +17804,7 @@ var registerCommandLifecycle = (runtime, activateAdvisor) => {
     runtime.manualProgressTimers.clear();
     runtime.manualProgress.clear();
     runtime.herdrActivity.clear();
+    await closeDashboard();
   });
 };
 
@@ -16559,8 +18149,8 @@ class ManualAdvisorDialog {
 
 // src/jev/classifier-key-store.ts
 import { readFileSync as readFileSync3, rmSync } from "node:fs";
-import { join as join4 } from "node:path";
-import { getAgentDir as getAgentDir4 } from "@earendil-works/pi-coding-agent";
+import { join as join8 } from "node:path";
+import { getAgentDir as getAgentDir5 } from "@earendil-works/pi-coding-agent";
 
 // src/jev/key-file.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
@@ -16596,7 +18186,7 @@ var writeKeyFile = (path, key) => {
 // src/jev/classifier-key-store.ts
 var JEV_CLASSIFIER_KEY_SERVICE = "pi-advisor-jev-classifier";
 var JEV_CLASSIFIER_KEY_NAME = "classifier-api-key";
-var keyFilePath = () => join4(getAgentDir4(), "jev_classifier_api_key");
+var keyFilePath = () => join8(getAgentDir5(), "jev_classifier_api_key");
 var classifierKeyFailClosed = false;
 var disableJevClassifierKeyForRuntime = () => {
   classifierKeyFailClosed = true;
@@ -17395,236 +18985,8 @@ var registerModelCommands = (runtime) => {
   });
 };
 
-// src/outcome-stats.ts
-import { readFile as readFile2 } from "node:fs/promises";
-
-// src/outcomes.ts
-import { createHmac, randomBytes } from "node:crypto";
-import {
-  appendFile,
-  chmod,
-  link,
-  mkdir,
-  open as open4,
-  readFile,
-  stat,
-  unlink,
-  writeFile
-} from "node:fs/promises";
-import { join as join5 } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
-import { getAgentDir as getAgentDir5 } from "@earendil-works/pi-coding-agent";
-var ADOPTIONS = [
-  "followed",
-  "not-followed",
-  "unknown"
-];
-var VALIDATIONS = [
-  "passed",
-  "failed",
-  "not-run",
-  "unknown"
-];
-var OUTCOME_TRIGGERS = [
-  "manual",
-  "executor-requested",
-  "turn-gate",
-  "repeated-tool-call"
-];
-var MAX_LOG_BYTES = 1024 * 1024;
-var OUTCOME_LOG_MAX_BYTES = MAX_LOG_BYTES;
-var statePath = () => join5(getAgentDir5(), "advisor-outcomes-salt");
-var outcomeLogPath = () => join5(getAgentDir5(), "advisor-outcomes.jsonl");
-var isErrnoException = (error) => error instanceof Error && "code" in error;
-var salt = async () => {
-  const path = statePath();
-  await mkdir(getAgentDir5(), { mode: 448, recursive: true });
-  for (let attempt = 0;attempt < 20; attempt += 1) {
-    try {
-      const existing = await readFile(path);
-      if (existing.length === 32) {
-        return existing;
-      }
-      await unlink(path);
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "ENOENT") {
-        throw error;
-      }
-    }
-    const value = randomBytes(32);
-    const temporary = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.${attempt}`;
-    await writeFile(temporary, value, { mode: 384 });
-    try {
-      await link(temporary, path);
-      return value;
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-    } finally {
-      await unlink(temporary).catch(() => {
-        return;
-      });
-    }
-  }
-  throw new Error("Advisor outcome salt initialization did not complete.");
-};
-var sameFile = (left, right) => left.dev === right.dev && left.ino === right.ino;
-var withOutcomeLock = async (run) => {
-  const lockPath = `${outcomeLogPath()}.lock`;
-  for (let attempt = 0;attempt < 200; attempt += 1) {
-    try {
-      const lock = await open4(lockPath, "wx", 384);
-      const identity = await lock.stat();
-      try {
-        return await run();
-      } finally {
-        await lock.close();
-        const current = await stat(lockPath).catch(() => {
-          return;
-        });
-        if (current && sameFile(identity, current)) {
-          await unlink(lockPath).catch(() => {
-            return;
-          });
-        }
-      }
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-      const observed = await stat(lockPath).catch(() => {
-        return;
-      });
-      if (observed && Date.now() - observed.mtimeMs > 30000) {
-        const current = await stat(lockPath).catch(() => {
-          return;
-        });
-        if (current && sameFile(observed, current)) {
-          await unlink(lockPath).catch(() => {
-            return;
-          });
-        }
-        continue;
-      }
-      await sleep(5);
-    }
-  }
-  throw new Error("Timed out waiting to append an Advisor outcome.");
-};
-var adviceDigest = (advice, key) => createHmac("sha256", key).update(advice).digest("hex").slice(0, 16);
-var appendOutcome = async (record) => {
-  const path = outcomeLogPath();
-  await mkdir(getAgentDir5(), { mode: 448, recursive: true });
-  return withOutcomeLock(async () => {
-    const next = {
-      adoption: record.adoption,
-      adviceHash: adviceDigest(record.advice, await salt()),
-      timestamp: new Date().toISOString(),
-      trigger: record.trigger,
-      v: 1,
-      validationStatus: record.validationStatus
-    };
-    const line = `${JSON.stringify(next)}
-`;
-    const currentBytes = await stat(path).then((value) => value.size).catch((error) => {
-      if (error.code === "ENOENT") {
-        return 0;
-      }
-      throw error;
-    });
-    const overflow = currentBytes + Buffer.byteLength(line) > MAX_LOG_BYTES;
-    await (overflow ? writeFile(path, line, { encoding: "utf-8", mode: 384 }) : appendFile(path, line, { encoding: "utf-8", mode: 384 }));
-    await chmod(path, 384);
-    return next;
-  });
-};
-
-// src/outcome-stats.ts
-var ADOPTION_SET = new Set(ADOPTIONS);
-var VALIDATION_SET = new Set(VALIDATIONS);
-var TRIGGER_SET = new Set(OUTCOME_TRIGGERS);
-var isErrnoException2 = (error) => error instanceof Error && "code" in error;
-var isOutcomeRecord = (value) => isRecord(value) && value.v === 1 && isString(value.adoption) && ADOPTION_SET.has(value.adoption) && isString(value.adviceHash) && isString(value.timestamp) && Number.isFinite(Date.parse(value.timestamp)) && isString(value.trigger) && TRIGGER_SET.has(value.trigger) && isString(value.validationStatus) && VALIDATION_SET.has(value.validationStatus);
-var parseOutcomeLog = (text) => {
-  const records = [];
-  let malformedLines = 0;
-  for (const line of text.split(/\r?\n/u)) {
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      const value = JSON.parse(line);
-      if (isOutcomeRecord(value)) {
-        records.push(value);
-      } else {
-        malformedLines += 1;
-      }
-    } catch {
-      malformedLines += 1;
-    }
-  }
-  return { malformedLines, missing: false, records };
-};
-var readOutcomeLog = async (path = outcomeLogPath()) => {
-  try {
-    return parseOutcomeLog(await readFile2(path, "utf-8"));
-  } catch (error) {
-    if (isErrnoException2(error) && error.code === "ENOENT") {
-      return { malformedLines: 0, missing: true, records: [] };
-    }
-    throw error;
-  }
-};
-var emptyValidationStats = () => ({
-  failed: 0,
-  notRun: 0,
-  passed: 0,
-  total: 0,
-  unknown: 0
-});
-var aggregateOutcomeRecords = (records, malformedLines = 0) => {
-  const adoption = Object.fromEntries(ADOPTIONS.map((value) => [value, 0]));
-  const byTrigger = Object.fromEntries(OUTCOME_TRIGGERS.map((value) => [value, 0]));
-  const validationByAdoption = Object.fromEntries(ADOPTIONS.map((value) => [value, emptyValidationStats()]));
-  const adviceHashes = new Set;
-  let first;
-  let last;
-  for (const record of records) {
-    adoption[record.adoption] += 1;
-    byTrigger[record.trigger] += 1;
-    adviceHashes.add(record.adviceHash);
-    const validation = validationByAdoption[record.adoption];
-    validation.total += 1;
-    validation[record.validationStatus === "not-run" ? "notRun" : record.validationStatus] += 1;
-    const time = Date.parse(record.timestamp);
-    if (!first || time < first.time) {
-      first = { time, timestamp: record.timestamp };
-    }
-    if (!last || time > last.time) {
-      last = { time, timestamp: record.timestamp };
-    }
-  }
-  for (const value of Object.values(validationByAdoption)) {
-    const validated = value.passed + value.failed;
-    if (validated > 0) {
-      value.passRate = value.passed / validated;
-    }
-  }
-  return {
-    adoption,
-    byTrigger,
-    distinctAdvices: adviceHashes.size,
-    firstTimestamp: first?.timestamp,
-    lastTimestamp: last?.timestamp,
-    malformedLines,
-    total: records.length,
-    validationByAdoption
-  };
-};
-
 // src/commands/outcome-stats.ts
-var percent = (rate) => rate === undefined ? "n/a" : `${(rate * 100).toFixed(1)}%`;
+var percent2 = (rate) => rate === undefined ? "n/a" : `${(rate * 100).toFixed(1)}%`;
 var validatedCount = (value) => value.failed + value.passed;
 var timestamp = (value) => value ? new Date(value).toLocaleString() : "n/a";
 var formatAdvisorStats = ({
@@ -17651,8 +19013,8 @@ Enable outcome logging and record an outcome after an Advisor response to build 
   const triggerLines = Object.entries(stats.byTrigger).map(([trigger, count]) => `- ${trigger}: ${count}`);
   const adoptionLines = Object.entries(stats.adoption).map(([adoption, count]) => `- ${adoption}: ${count}`);
   const validationLines = [
-    `- followed: ${percent(followed.passRate)} passed (${followed.passed}/${validatedCount(followed)})`,
-    `- not-followed: ${percent(notFollowed.passRate)} passed (${notFollowed.passed}/${validatedCount(notFollowed)})`
+    `- followed: ${percent2(followed.passRate)} passed (${followed.passed}/${validatedCount(followed)})`,
+    `- not-followed: ${percent2(notFollowed.passRate)} passed (${notFollowed.passed}/${validatedCount(notFollowed)})`
   ];
   const ignored = malformedLines ? `
 
@@ -19403,7 +20765,8 @@ var registerCommands = (pi, dependencies = {}) => {
   const runtime = createCommandRuntime(pi, dependencies);
   const activate = (args, ctx, announce = true) => activateAdvisor(runtime, args, ctx, announce);
   registerCommandRenderers(runtime);
-  registerCommandLifecycle(runtime, activate);
+  const dashboard = registerDashboardCommand(runtime);
+  registerCommandLifecycle(runtime, activate, dashboard.close);
   registerManualCommand(runtime);
   registerModelCommands(runtime);
   registerOutcomeStatsCommand(runtime);

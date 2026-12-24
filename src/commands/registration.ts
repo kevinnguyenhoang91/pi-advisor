@@ -5,6 +5,7 @@ import type {
 
 import { activateAdvisor } from "./activation.ts";
 import { registerAdvisorConfigurationTool } from "./configuration-tool.ts";
+import { registerDashboardCommand } from "./dashboard.ts";
 import { registerCommandLifecycle } from "./lifecycle.ts";
 import { registerManualCommand } from "./manual-command.ts";
 import { registerModelCommands } from "./model-commands.ts";
@@ -24,7 +25,8 @@ export const registerCommands = (
     activateAdvisor(runtime, args, ctx, announce);
 
   registerCommandRenderers(runtime);
-  registerCommandLifecycle(runtime, activate);
+  const dashboard = registerDashboardCommand(runtime);
+  registerCommandLifecycle(runtime, activate, dashboard.close);
   registerManualCommand(runtime);
   registerModelCommands(runtime);
   registerOutcomeStatsCommand(runtime);
