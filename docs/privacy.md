@@ -90,6 +90,14 @@ The Scout call creates separate provider usage and cost. Its metrics are local a
 
 When enabled, `~/.pi/agent/advisor-outcomes.jsonl` stores bounded, rotating JSONL records containing only a version, timestamp, salted truncated advice digest, trigger, adoption, and validation status. It stores no prompt, advice, paths, tool output, repository data, session ID, or advice ID.
 
+## Decision dashboard
+
+`/advisor-dashboard` is read-only and starts a server only when you run it. It reads saved sessions whose working directory is the current project, the outcome ledger, `bench/reports`, decision records in `docs/adr`, `docs/adrs`, or `docs/decisions`, `CHANGELOG.md`, and recent commit subjects. It writes no files and sends nothing to the model or to any external service.
+
+The server listens on `127.0.0.1` with a random port and stops when you quit. In Pi it also stops when the session reloads or is replaced; OMP keeps it running across `/new`. Each link works once, for 60 seconds, and is exchanged for a browser cookie. Lists omit questions and advice; a decision's detail page shows both in full, after best-effort secret redaction. Ledger totals cover all projects because the ledger does not record a project.
+
+Pi saves a new session only after the first assistant reply, so earlier decisions appear once that happens. Unsaved sessions, and loop gates skipped because the call budget ran out, leave no session entry and do not appear. Consultations called from OMP `eval` do not appear either, because OMP does not save their question or advice; those run through its `bash` tool do. Calls made inside Pi Codemode may not be saved as separate entries.
+
 ## Jev classifier screening and the turn gate
 
 The optional consultation filter (`advisorJevFilterEnabled`) and proactive turn gate (`advisorJevTurnGateEveryTurns`) are off by default. `/advisor-settings` → **Jev classifier** offers classifier models registered with Pi whose providers have usable Pi-managed authentication, plus the explicit **Jev API Key** path. Custom classifiers require a Pi provider extension; `models.json` alone does not register classifier implementations. `advisorJevClassifier` stores only a concrete `provider/model` ref or `jev-api-key`.

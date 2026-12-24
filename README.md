@@ -21,6 +21,7 @@ Keep implementation on a fast **Executor** model and borrow a smarter **Advisor*
 - **Model & reasoning controls:** Separate Executor/Advisor models (same-model skipped by default), `provider/model` whitelists, and one-retry fallback without burning a second budget slot.
 - **Cached follow-ups** via `followUpTo` using a short-lived, redacted payload prefix.
 - **Vision reviews** for PNG, JPEG, GIF, and WebP in selected context when the Advisor supports images.
+- **Decision dashboard:** `/advisor-dashboard` shows Advisor decisions, outcomes, benchmark results, and project decision records in your browser, served only on your machine.
 - **Context & screening:** Optional classifier screening, searchable `/advisor-settings` (saves immediately), persistent/Simple modes, Herdr integration, and experimental **Advisor Scout** (Executor-curated history).
 
 ## Install
@@ -59,6 +60,7 @@ One npm package, installed through each harness's native mechanism. Verified by 
 /advisor-models     # Set Executor, Advisor, and optional fallback
 /advisor-settings   # Configure gates, modes, privacy, and limits
 /advisor-stats      # View outcome adoption and validation stats
+/advisor-dashboard  # Browse this project's decisions in a local web page
 ```
 
 Or enable and set both models at once:
@@ -80,6 +82,7 @@ Enable **Simple Mode** in `/advisor-settings` for the fastest setup.
 | `/advisor-models`         | Choose Executor, Advisor, and fallback models.    |
 | `/advisor-settings`       | Configure behavior, context, privacy, and limits. |
 | `/advisor-stats`          | Show outcome adoption and validation pass rates.  |
+| `/advisor-dashboard`      | Open a local web dashboard of project decisions.  |
 | `/advisor-off`            | Disable Advisor tools (globally or per-session).  |
 
 > **Tip:** Set `"advisorActivation": "session"` in global `advisor.json` (or in `/advisor-settings`) to keep Advisor tools off by default on each session start.

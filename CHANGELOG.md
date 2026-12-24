@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## Unreleased
 
+### Added
+
+- `/advisor-dashboard` opens a read-only web dashboard for the current project. It shows loop-gate decisions and consultations from saved sessions, recorded advice outcomes, `bench:decisions` reports when present, and decision records, releases, and notable commits. The server listens only on `127.0.0.1`, uses single-use launch links, and stops when you quit.
+
 ## 0.19.0 - 2026-12-20
 
 ### Added
