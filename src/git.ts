@@ -236,3 +236,37 @@ export const collectGitContext = async (
     };
   }
 };
+
+interface CommitSubject {
+  date: string;
+  hash: string;
+  subject: string;
+}
+
+const COMMIT_SCAN_LIMIT = 1000;
+
+/** Lists recent commit subjects; an unavailable repository yields an empty list. */
+export const collectCommitSubjects = async (
+  cwd: string,
+  run: GitRunner = deadlineRunner()
+): Promise<CommitSubject[]> => {
+  try {
+    const output = await run(
+      [
+        "log",
+        "--no-show-signature",
+        `--max-count=${COMMIT_SCAN_LIMIT}`,
+        "--format=%h%x1f%aI%x1f%s",
+      ],
+      cwd
+    );
+
+    return output.split("\n").flatMap((line) => {
+      const [hash, date, subject] = line.split("\u001F");
+
+      return hash && date && subject ? [{ date, hash, subject }] : [];
+    });
+  } catch {
+    return [];
+  }
+};
